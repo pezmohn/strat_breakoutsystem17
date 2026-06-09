@@ -1,0 +1,1180 @@
+//@version=6
+// ============================================================================
+// BREAKOUT SYSTEMS v1.7
+// Improvements vs v1.6:
+// - Explicit New York time handling for RTH/session logic.
+// - Gap locks at the 09:30 ET RTH open, not at the first calendar-day bar.
+// - S5/S5M use a real E3 pending-limit state with fill/cancel/timeout.
+// - 5-minute systems use confirmed 5-minute bars to reduce repaint behavior.
+// - H8/S8 are guarded to 1-minute charts because their IB/RVOL logic is 1m-based.
+// - H8 retest/touch logic separates breakout state from active trade state.
+// - IB box is created once and updated instead of deleted/recreated each bar.
+// - Risk input now produces estimated share size in labels/table.
+// ============================================================================
+
+indicator("Breakout Systems v1.7", overlay=true,
+     max_boxes_count=500, max_labels_count=500, max_lines_count=500,
+     max_bars_back=5000)
+
+// === INPUTS =================================================================
+
+var grpGlobal = "Global"
+atrLen        = input.int(14, "ATR Length (Daily)", minval=1, group=grpGlobal)
+maxAtrRatio   = input.float(0.5, "Max Box/ATR Ratio", step=0.05, group=grpGlobal)
+minStopPct    = input.float(0.1, "Min Stop Distance (%)", step=0.05, group=grpGlobal) / 100
+riskUsd       = input.float(25, "Risk per Trade ($)", minval=0, step=5, group=grpGlobal)
+
+var grpS5 = "S5 - Breakout Box (11:00-15:00 ET)"
+s5Enable      = input.bool(true, "Enable S5", group=grpS5)
+s5StartH      = input.int(11, "Start Hour ET", group=grpS5)
+s5CutoffH     = input.int(15, "Cutoff Hour ET", group=grpS5)
+s5Warmup      = input.int(20, "Warmup Bars (RTH 5min)", group=grpS5)
+s5E3Timeout   = input.int(3, "E3 Timeout (5min bars)", minval=1, maxval=12, group=grpS5)
+
+var grpS5M = "S5M - Morning Gap-Aligned (9:35-10:55 ET)"
+s5mEnable     = input.bool(true, "Enable S5M", group=grpS5M)
+s5mStartMin   = input.int(575, "Start (minutes from midnight ET)", group=grpS5M)
+s5mEndMin     = input.int(655, "End (minutes from midnight ET)", group=grpS5M)
+
+var grpS7 = "S7 - Failed Breakout (Reversal)"
+s7Enable      = input.bool(true, "Enable S7", group=grpS7)
+
+var grpH8 = "H8 - IB Breakout System"
+h8Enable      = input.bool(true, "Enable H8", group=grpH8)
+h8MinGap      = input.float(3.0, "Min Gap %", step=0.5, group=grpH8)
+h8MinPrice    = input.float(10.0, "Min Price $", step=1, group=grpH8)
+h8MinIBRange  = input.float(0.50, "Min IB Range $", step=0.1, group=grpH8)
+h8IBMinutes   = input.int(30, "IB Duration (min from open)", minval=5, maxval=120, group=grpH8)
+h8StopPct     = input.float(15.0, "Stop % of IB Range", step=1, group=grpH8) / 100
+h8MinStopDollar = input.float(0.10, "Min Stop $", step=0.01, group=grpH8)
+h8TouchZone   = input.float(0.2, "Touch Zone % of price", step=0.05, group=grpH8) / 100
+h8TrapMaxBars = input.int(5, "Trap Max Bars", minval=1, maxval=20, group=grpH8)
+h8EntryCutoffH = input.int(15, "Entry Cutoff Hour ET", minval=10, maxval=16, group=grpH8)
+h8ShowIBBox   = input.bool(true, "Show IB Range Box", group=grpH8)
+h8ShowFormingIBBox = input.bool(true, "Show Forming IB Box", group=grpH8,
+     tooltip="Shows the developing 09:30-10:00 ET IB range in gray before it is locked.")
+h8ShowADRRails = input.bool(true, "Show Open +/- ADR Rails", group=grpH8,
+     tooltip="Shows RTH open +/- the selected ADR multiple during the IB window.")
+h8ADRMult = input.float(0.5, "ADR Rail Multiple", minval=0.1, maxval=2.0, step=0.1, group=grpH8)
+h8ShowADRExtremeRails = input.bool(true, "Show Open +/- 1 ADR Extreme Rails", group=grpH8,
+     tooltip="Shows red Open +/- 1 ADR rails as full-day extension/exhaustion context.")
+h8UseDynamicADRRails = input.bool(false, "Adjust ADR Rails by Premarket Volatility", group=grpH8,
+     tooltip="Optional. Uses premarket range/ADR when extended-hours data is available. Raw premarket volume is intentionally not used.")
+h8ShowTrail   = input.bool(true, "Show Chandelier Trail", group=grpH8)
+h8ShowVolBadge = input.bool(true, "Show RVOL Badge", group=grpH8)
+h8RVOLThreshold = input.float(2.0, "RVOL Threshold", step=0.5, group=grpH8)
+h8RVOLLookback = input.int(10, "RVOL Lookback (days)", minval=3, maxval=12, group=grpH8,
+     tooltip="Uses 390 one-minute bars per day. Capped at 12 days to stay inside Pine's history buffer.")
+h8ShowTarget  = input.bool(true, "Show MFE Target Line", group=grpH8)
+h8ShowAmpel   = input.bool(true, "Show Post-Bar Ampel", group=grpH8)
+
+var grpS8 = "S8 - IB Extension Short"
+s8Enable      = input.bool(true, "Enable S8", group=grpS8)
+s8MinGap      = input.float(3.0, "Min Gap DOWN %", step=0.5, group=grpS8)
+s8AcceptBars  = input.int(2, "Acceptance Bars below IB Low", minval=1, maxval=5, group=grpS8)
+s8StopPct     = input.float(2.0, "Stop: % of IB Range above IB Low", step=0.5, group=grpS8)
+s8Cutoff      = input.int(15, "Entry Cutoff Hour ET", minval=10, maxval=16, group=grpS8)
+s8UseVAL      = input.bool(true, "Require Open < Prior Day VAL", group=grpS8)
+
+var grpSC = "Session Context"
+scEnable      = input.bool(true, "Enable Session Context", group=grpSC)
+scShowVA      = input.bool(true, "Show Prior Day VA (POC/VAH/VAL)", group=grpSC)
+scShowOpenType = input.bool(true, "Show Open Type Label", group=grpSC)
+scVAPct       = input.float(70.0, "Value Area %", minval=50, maxval=90, step=5, group=grpSC)
+scVABins      = input.int(50, "Volume Profile Resolution", minval=20, maxval=100, group=grpSC)
+scDriveATR    = input.float(0.5, "Drive Threshold (x ATR)", step=0.1, group=grpSC)
+scDriveRetrace = input.float(20.0, "Max Drive Retracement %", step=5, group=grpSC)
+
+var grpViz = "Visuals"
+showBoxes     = input.bool(false, "Show Compression Boxes", group=grpViz)
+showEntries   = input.bool(true, "Show Entry/Stop Lines", group=grpViz)
+showLabels    = input.bool(true, "Show Signal Labels", group=grpViz)
+showTable     = input.bool(true, "Show Info Table", group=grpViz)
+showGap       = input.bool(true, "Show Gap Arrow (S5M)", group=grpViz)
+
+// === COLORS =================================================================
+
+h8CleanCol  = color.new(#FFD600, 0)
+h8TrapCol   = color.new(#FF6F00, 0)
+h8RetestCol = color.new(#AB47BC, 0)
+h8IBBoxCol  = color.new(#FFD600, 90)
+h8IBBorderCol = color.new(#FFD600, 50)
+h8FormingIBCol = color.new(#9E9E9E, 88)
+h8ADRCol = color.new(#9E9E9E, 35)
+h8ADRExtremeCol = color.new(#F44336, 20)
+
+s5LongCol   = color.new(#2196F3, 0)
+s5ShortCol  = color.new(#FF5722, 0)
+s5mLongCol  = color.new(#4CAF50, 0)
+s5mShortCol = color.new(#E91E63, 0)
+s7LongCol   = color.new(#FF9800, 0)
+s7ShortCol  = color.new(#9C27B0, 0)
+s8Col       = color.new(#E040FB, 0)
+stopCol     = color.new(#F44336, 0)
+
+TZ = "America/New_York"
+
+// === TIME / SESSION ==========================================================
+
+etHour = hour(time, TZ)
+etMin = minute(time, TZ)
+etMins = etHour * 60 + etMin
+etDayKey = year(time, TZ) * 10000 + month(time, TZ) * 100 + dayofmonth(time, TZ)
+newDay1 = ta.change(etDayKey) != 0
+
+isRTH = etMins >= 570 and etMins < 960
+rthOpenBar = isRTH and not isRTH[1]
+isPremarket = etMins >= 240 and etMins < 570
+isOneMin = timeframe.isminutes and timeframe.multiplier == 1
+isFiveMin = timeframe.isminutes and timeframe.multiplier == 5
+tfWarn = not (isOneMin or isFiveMin)
+h8TfOK = isOneMin
+
+s5InWindow  = etMins >= (s5StartH * 60) and etMins < (s5CutoffH * 60)
+s5mInWindow = etMins >= s5mStartMin and etMins < s5mEndMin
+
+// === 5-MIN DATA, CONFIRMED ===================================================
+
+// Values are shifted by one 5-minute bar. Signals therefore evaluate only after
+// the breakout/fail bar is confirmed.
+[h5, l5, c5, o5, v5] = request.security(syminfo.tickerid, "5", [high[1], low[1], close[1], open[1], volume[1]],
+     lookahead=barmerge.lookahead_off)
+[h5_1, l5_1, c5_1] = request.security(syminfo.tickerid, "5", [high[2], low[2], close[2]],
+     lookahead=barmerge.lookahead_off)
+[h5_2, l5_2, c5_2] = request.security(syminfo.tickerid, "5", [high[3], low[3], close[3]],
+     lookahead=barmerge.lookahead_off)
+
+curr5minBarTime = request.security(syminfo.tickerid, "5", time, lookahead=barmerge.lookahead_off)
+var int prev5minBarTime = na
+is5minNew = na(prev5minBarTime) or curr5minBarTime != prev5minBarTime
+
+var int barCount5 = 0
+if rthOpenBar
+    barCount5 := 1
+else if is5minNew and isRTH
+    barCount5 += 1
+
+if is5minNew
+    prev5minBarTime := curr5minBarTime
+
+// Daily ATR & ADR. Visual ADR context is based only on completed daily bars,
+// so IB %ADR and Open +/- ADR rails use the same fixed intraday baseline.
+atrVal = request.security(syminfo.tickerid, "D", ta.atr(atrLen), lookahead=barmerge.lookahead_off)
+adrRailBaseADR = request.security(syminfo.tickerid, "D", ta.sma(high[1] - low[1], 14), lookahead=barmerge.lookahead_off)
+adrBase = adrRailBaseADR
+
+// === GAP =====================================================================
+
+prevDayClose = request.security(syminfo.tickerid, "D", close[1], lookahead=barmerge.lookahead_on)
+
+var float gapPct = na
+var bool gapLocked = false
+
+if newDay1
+    gapPct := na
+    gapLocked := false
+
+if rthOpenBar and not gapLocked and not na(prevDayClose) and prevDayClose > 0
+    gapPct := ((open - prevDayClose) / prevDayClose) * 100
+    gapLocked := true
+
+gapForLogic = nz(gapPct, 0)
+
+// RTH open and optional premarket volatility context for ADR rails. Premarket
+// context only works when extended-hours bars are available on the chart.
+var float rthOpenPx = na
+var float pmHigh = na
+var float pmLow = na
+var float adrRailUpperLocked = na
+var float adrRailLowerLocked = na
+var float adrRailMultLocked = na
+var float adrExtremeUpperLocked = na
+var float adrExtremeLowerLocked = na
+
+if newDay1
+    rthOpenPx := na
+    pmHigh := na
+    pmLow := na
+    adrRailUpperLocked := na
+    adrRailLowerLocked := na
+    adrRailMultLocked := na
+    adrExtremeUpperLocked := na
+    adrExtremeLowerLocked := na
+
+if isPremarket
+    pmHigh := na(pmHigh) ? high : math.max(pmHigh, high)
+    pmLow := na(pmLow) ? low : math.min(pmLow, low)
+
+if rthOpenBar
+    rthOpenPx := open
+
+pmRange = not na(pmHigh) and not na(pmLow) ? pmHigh - pmLow : na
+pmRangeADR = not na(pmRange) and not na(adrRailBaseADR) and adrRailBaseADR > 0 ? pmRange / adrRailBaseADR : na
+adrRailDynFactor = not h8UseDynamicADRRails or na(pmRangeADR) ? 1.0 : pmRangeADR >= 0.70 ? 1.25 : pmRangeADR >= 0.40 ? 1.10 : pmRangeADR <= 0.15 ? 0.85 : 1.0
+adrRailMultEffective = h8ADRMult * adrRailDynFactor
+
+if rthOpenBar and not na(rthOpenPx) and not na(adrRailBaseADR)
+    adrRailMultLocked := adrRailMultEffective
+    adrRailUpperLocked := rthOpenPx + adrRailBaseADR * adrRailMultLocked
+    adrRailLowerLocked := rthOpenPx - adrRailBaseADR * adrRailMultLocked
+    adrExtremeUpperLocked := rthOpenPx + adrRailBaseADR
+    adrExtremeLowerLocked := rthOpenPx - adrRailBaseADR
+
+adrRailUpper = adrRailUpperLocked
+adrRailLower = adrRailLowerLocked
+adrExtremeUpper = adrExtremeUpperLocked
+adrExtremeLower = adrExtremeLowerLocked
+adrRailMultForDisplay = nz(adrRailMultLocked, adrRailMultEffective)
+
+// === HELPERS =================================================================
+
+sharesForRisk(_entry, _stop) =>
+    dist = math.abs(_entry - _stop)
+    dist > 0 and riskUsd > 0 ? math.floor(riskUsd / dist) : na
+
+fmtPrice(_v) =>
+    str.tostring(_v, format.mintick)
+
+// === BOX DETECTION ============================================================
+
+boxHigh5  = math.max(h5, h5_1)
+boxLow5   = math.min(l5, l5_1)
+boxRange5 = boxHigh5 - boxLow5
+midpoint5 = (boxHigh5 + boxLow5) / 2
+stopDist5 = boxRange5 / 2
+
+boxAtrRatio   = atrVal > 0 ? boxRange5 / atrVal : na
+isOutsideBar5 = (h5 > h5_1) and (l5 < l5_1)
+minStopDist   = midpoint5 * minStopPct
+
+isValidBox  = not na(boxAtrRatio) and boxAtrRatio < maxAtrRatio
+isValidStop = stopDist5 >= minStopDist
+
+brokeHigh5 = h5 > h5_1
+brokeLow5  = l5 < l5_1
+
+// === S5 / S5M SETUPS ==========================================================
+
+s5Core = s5Enable and isValidBox and isValidStop and isRTH and s5InWindow and not isOutsideBar5 and barCount5 >= s5Warmup
+s5LongSetup  = s5Core and brokeHigh5 and not brokeLow5 and is5minNew
+s5ShortSetup = s5Core and brokeLow5  and not brokeHigh5 and is5minNew
+
+s5mCore = s5mEnable and isValidBox and isValidStop and isRTH and s5mInWindow and not isOutsideBar5 and gapLocked
+s5mLongSetup  = s5mCore and brokeHigh5 and not brokeLow5 and gapForLogic > 0 and is5minNew
+s5mShortSetup = s5mCore and brokeLow5  and not brokeHigh5 and gapForLogic < 0 and is5minNew
+
+// Real E3 pending-limit handling. One S5/S5M pending setup at a time because
+// their time windows do not overlap in the configured system.
+var bool  e3Pending = false
+var int   e3Dir = 0
+var int   e3System = 0       // 5 = S5, 55 = S5M
+var float e3Entry = na
+var float e3Stop = na
+var float e3BoxHigh = na
+var float e3BoxLow = na
+var int   e3Wait5 = 0
+var int   e3Signal5Time = na
+
+var bool s5Long = false
+var bool s5Short = false
+var bool s5mLong = false
+var bool s5mShort = false
+var bool e3Cancelled = false
+
+s5Long := false
+s5Short := false
+s5mLong := false
+s5mShort := false
+e3Cancelled := false
+
+newE3Long = not e3Pending and (s5LongSetup or s5mLongSetup)
+newE3Short = not e3Pending and (s5ShortSetup or s5mShortSetup)
+
+if newE3Long or newE3Short
+    e3Pending := true
+    e3Dir := newE3Long ? 1 : -1
+    e3System := (s5LongSetup or s5ShortSetup) ? 5 : 55
+    e3Entry := midpoint5
+    e3Stop := e3Dir == 1 ? boxLow5 : boxHigh5
+    e3BoxHigh := boxHigh5
+    e3BoxLow := boxLow5
+    e3Wait5 := 0
+    e3Signal5Time := curr5minBarTime
+
+if e3Pending and is5minNew and curr5minBarTime != e3Signal5Time
+    e3Wait5 += 1
+
+e3Filled = e3Pending and (e3Dir == 1 ? low <= e3Entry : high >= e3Entry)
+if e3Filled
+    if e3System == 5 and e3Dir == 1
+        s5Long := true
+    if e3System == 5 and e3Dir == -1
+        s5Short := true
+    if e3System == 55 and e3Dir == 1
+        s5mLong := true
+    if e3System == 55 and e3Dir == -1
+        s5mShort := true
+    e3Pending := false
+else if e3Pending and e3Wait5 >= s5E3Timeout
+    e3Cancelled := true
+    e3Pending := false
+
+// === S7 ======================================================================
+
+s7FailedLong = s7Enable and isValidBox and isValidStop and isRTH and not isOutsideBar5 and h5_2 > math.max(h5, h5_1) and c5_2 > boxHigh5 and c5_1 <= boxHigh5 and boxAtrRatio < maxAtrRatio
+s7FailedShort = s7Enable and isValidBox and isValidStop and isRTH and not isOutsideBar5 and l5_2 < math.min(l5, l5_1) and c5_2 < boxLow5 and c5_1 >= boxLow5 and boxAtrRatio < maxAtrRatio
+
+s7Long  = s7FailedShort and is5minNew
+s7Short = s7FailedLong and is5minNew
+
+// === H8: IB BREAKOUT ==========================================================
+
+var float h8IBHigh = na
+var float h8IBLow  = na
+var bool  h8IBLocked = false
+var int   h8IBBarIdx = na
+var int   h8IBStartBarIdx = na
+
+ibStartMin = 570
+ibEndMin   = ibStartMin + h8IBMinutes
+
+if newDay1
+    h8IBHigh := na
+    h8IBLow := na
+    h8IBLocked := false
+    h8IBBarIdx := na
+    h8IBStartBarIdx := na
+
+if h8TfOK and not h8IBLocked and etMins >= ibStartMin and etMins < ibEndMin
+    if na(h8IBStartBarIdx)
+        h8IBStartBarIdx := bar_index
+    h8IBHigh := na(h8IBHigh) ? high : math.max(h8IBHigh, high)
+    h8IBLow  := na(h8IBLow)  ? low  : math.min(h8IBLow, low)
+
+if h8TfOK and not h8IBLocked and etMins >= ibEndMin and not na(h8IBHigh)
+    h8IBLocked := true
+    h8IBBarIdx := bar_index
+
+h8IBRange = h8IBLocked ? h8IBHigh - h8IBLow : na
+
+// RVOL same RTH minute over prior sessions. This block is intentionally enabled
+// only on 1-minute charts.
+BARS_PER_DAY = 390
+h8HistVolSum = 0.0
+h8HistVolCount = 0
+if h8TfOK
+    availableRVOLDays = int(math.floor(bar_index / BARS_PER_DAY))
+    safeRVOLLookback = math.min(h8RVOLLookback, availableRVOLDays)
+    if safeRVOLLookback >= 1
+        for i = 1 to safeRVOLLookback
+            int offset = i * BARS_PER_DAY
+            float histVol = nz(volume[offset], 0)
+            if histVol > 0
+                h8HistVolSum += histVol
+                h8HistVolCount += 1
+
+h8HistVolAvg = h8HistVolCount >= 3 ? h8HistVolSum / h8HistVolCount : 0
+h8RVOL = h8HistVolAvg > 0 ? volume / h8HistVolAvg : 0
+h8IsHiVol = h8RVOL >= h8RVOLThreshold
+
+var float h8IBVolSum = 0.0
+var int h8IBVolBars = 0
+
+if newDay1
+    h8IBVolSum := 0.0
+    h8IBVolBars := 0
+
+if h8TfOK and not h8IBLocked and etMins >= ibStartMin and etMins < ibEndMin
+    h8IBVolSum += volume
+    h8IBVolBars += 1
+
+h8IBAvgVol = h8IBVolBars > 0 ? h8IBVolSum / h8IBVolBars : 0
+
+// Post-bar ampel state.
+var int   h8AmpelBarIdx = na
+var bool  h8AmpelIsLong = false
+var float h8AmpelEntryPrice = na
+
+h8AmpelReady = not na(h8AmpelBarIdx) and bar_index == h8AmpelBarIdx + 1
+h8AmpelBarRange = high - low
+h8AmpelClosePos = h8AmpelBarRange > 0 ? (close - low) / h8AmpelBarRange : 0.5
+h8AmpelAligned = h8AmpelIsLong ? h8AmpelClosePos : (1 - h8AmpelClosePos)
+h8AmpelBodyTop = math.max(open, close)
+h8AmpelBodyBot = math.min(open, close)
+h8AmpelAdvWick = h8AmpelBarRange > 0 ? (h8AmpelIsLong ? (h8AmpelBodyBot - low) / h8AmpelBarRange : (high - h8AmpelBodyTop) / h8AmpelBarRange) : 0
+h8AmpelConfirms = h8AmpelIsLong ? close > open : close < open
+h8AmpelGreen  = h8AmpelReady and h8AmpelConfirms and h8AmpelAligned > 0.5 and h8AmpelAdvWick < 0.35
+h8AmpelRed    = h8AmpelReady and (h8AmpelAligned < 0.25 or h8AmpelAdvWick > 0.50)
+h8AmpelYellow = h8AmpelReady and not h8AmpelGreen and not h8AmpelRed
+h8AmpelIdealWick = h8AmpelReady and h8AmpelAdvWick >= 0.05 and h8AmpelAdvWick <= 0.20
+
+h8GapOK    = math.abs(gapForLogic) >= h8MinGap
+h8PriceOK  = close >= h8MinPrice
+h8RangeOK  = not na(h8IBRange) and h8IBRange >= h8MinIBRange
+h8Active   = h8TfOK and h8Enable and isRTH and h8IBLocked and h8GapOK and h8PriceOK and h8RangeOK and etMins < h8EntryCutoffH * 60
+
+h8TouchHigh = h8Active and high >= h8IBHigh * (1 - h8TouchZone) and high <= h8IBHigh * (1 + h8TouchZone * 2)
+h8TouchLow  = h8Active and low  <= h8IBLow  * (1 + h8TouchZone) and low  >= h8IBLow  * (1 - h8TouchZone * 2)
+h8RetestHighTouch = h8Active and low <= h8IBHigh * (1 + h8TouchZone) and low >= h8IBHigh * (1 - h8TouchZone * 2)
+h8RetestLowTouch = h8Active and high >= h8IBLow * (1 - h8TouchZone) and high <= h8IBLow * (1 + h8TouchZone * 2)
+
+var int   h8HighTouchCount = 0
+var int   h8LowTouchCount  = 0
+var int   h8HighTrapBars   = 0
+var int   h8LowTrapBars    = 0
+var bool  h8HighBroken     = false
+var bool  h8LowBroken      = false
+var bool  h8HighRetestUsed = false
+var bool  h8LowRetestUsed  = false
+var float h8HighEntry      = na
+var float h8LowEntry       = na
+var float h8HighPeak       = na
+var float h8LowPeak        = na
+var float h8HighStop       = na
+var float h8LowStop        = na
+var bool  h8HighInTrade    = false
+var bool  h8LowInTrade     = false
+var int   h8HighRetestBar  = 0
+var int   h8LowRetestBar   = 0
+
+if newDay1
+    h8HighTouchCount := 0
+    h8LowTouchCount := 0
+    h8HighTrapBars := 0
+    h8LowTrapBars := 0
+    h8HighBroken := false
+    h8LowBroken := false
+    h8HighRetestUsed := false
+    h8LowRetestUsed := false
+    h8HighEntry := na
+    h8LowEntry := na
+    h8HighPeak := na
+    h8LowPeak := na
+    h8HighStop := na
+    h8LowStop := na
+    h8HighInTrade := false
+    h8LowInTrade := false
+    h8HighRetestBar := 0
+    h8LowRetestBar := 0
+
+h8StopDist(entryPrice) =>
+    sd = h8IBRange * h8StopPct
+    math.max(math.max(sd, h8MinStopDollar), entryPrice * 0.001)
+
+h8CleanLong = false
+h8TrapLong = false
+h8RetestLong = false
+h8CleanShort = false
+h8TrapShort = false
+h8RetestShort = false
+
+if h8Active and not na(h8IBHigh)
+    if h8TouchHigh and not h8HighBroken
+        h8HighTouchCount += 1
+
+    if h8HighTouchCount > 0 and not h8HighBroken
+        if close < h8IBHigh
+            h8HighTrapBars += 1
+        if h8HighTrapBars >= 1 and h8HighTrapBars <= h8TrapMaxBars and close > h8IBHigh
+            h8TrapLong := true
+            h8HighBroken := true
+            sd = h8StopDist(close)
+            h8HighEntry := close
+            h8HighStop := close - sd
+            h8HighPeak := close
+            h8HighInTrade := true
+            h8HighRetestBar := 0
+
+    if not h8HighBroken and close > h8IBHigh
+        h8HighBroken := true
+        h8HighRetestBar := 0
+        if close > open
+            h8CleanLong := true
+            sd = h8StopDist(close)
+            h8HighEntry := close
+            h8HighStop := close - sd
+            h8HighPeak := close
+            h8HighInTrade := true
+
+    if h8HighBroken
+        h8HighRetestBar += 1
+        if not h8HighInTrade and not h8HighRetestUsed and h8HighRetestBar >= 3 and h8RetestHighTouch and close > h8IBHigh
+            h8RetestLong := true
+            h8HighRetestUsed := true
+            sd = h8StopDist(close)
+            h8HighEntry := close
+            h8HighStop := close - sd
+            h8HighPeak := close
+            h8HighInTrade := true
+
+    if h8HighInTrade and not na(h8HighEntry)
+        h8HighPeak := math.max(h8HighPeak, high)
+        chandelierStop = h8HighPeak - h8StopDist(h8HighEntry) * 0.5
+        h8HighStop := math.max(h8HighStop, chandelierStop)
+        if low <= h8HighStop
+            h8HighInTrade := false
+
+if h8Active and not na(h8IBLow)
+    if h8TouchLow and not h8LowBroken
+        h8LowTouchCount += 1
+
+    if h8LowTouchCount > 0 and not h8LowBroken
+        if close > h8IBLow
+            h8LowTrapBars += 1
+        if h8LowTrapBars >= 1 and h8LowTrapBars <= h8TrapMaxBars and close < h8IBLow
+            h8TrapShort := true
+            h8LowBroken := true
+            sd = h8StopDist(close)
+            h8LowEntry := close
+            h8LowStop := close + sd
+            h8LowPeak := close
+            h8LowInTrade := true
+            h8LowRetestBar := 0
+
+    if not h8LowBroken and close < h8IBLow
+        h8LowBroken := true
+        h8LowRetestBar := 0
+        if close < open
+            h8CleanShort := true
+            sd = h8StopDist(close)
+            h8LowEntry := close
+            h8LowStop := close + sd
+            h8LowPeak := close
+            h8LowInTrade := true
+
+    if h8LowBroken
+        h8LowRetestBar += 1
+        if not h8LowInTrade and not h8LowRetestUsed and h8LowRetestBar >= 3 and h8RetestLowTouch and close < h8IBLow
+            h8RetestShort := true
+            h8LowRetestUsed := true
+            sd = h8StopDist(close)
+            h8LowEntry := close
+            h8LowStop := close + sd
+            h8LowPeak := close
+            h8LowInTrade := true
+
+    if h8LowInTrade and not na(h8LowEntry)
+        h8LowPeak := math.min(h8LowPeak, low)
+        chandelierStop = h8LowPeak + h8StopDist(h8LowEntry) * 0.5
+        h8LowStop := math.min(h8LowStop, chandelierStop)
+        if high >= h8LowStop
+            h8LowInTrade := false
+
+h8Long  = h8CleanLong or h8TrapLong or h8RetestLong
+h8Short = h8CleanShort or h8TrapShort or h8RetestShort
+
+h8MFETarget(_ibAdr, _rvol) =>
+    float result = 0.0
+    if _ibAdr < 0.25
+        result := _rvol < 1.0 ? 0.29 : _rvol < 2.0 ? 0.38 : 0.42
+    else if _ibAdr < 0.50
+        result := _rvol < 1.0 ? 0.47 : _rvol < 2.0 ? 0.57 : 0.73
+    else
+        result := _rvol < 1.0 ? 0.67 : _rvol < 2.0 ? 0.81 : 1.09
+    result
+
+var float h8TargetHigh = na
+var float h8TargetLow = na
+
+if newDay1
+    h8TargetHigh := na
+    h8TargetLow := na
+
+h8IBRangeADR_early = (h8IBLocked and not na(adrBase) and adrBase > 0) ? h8IBRange / adrBase : na
+h8MFEPct = not na(h8IBRangeADR_early) ? h8MFETarget(h8IBRangeADR_early, h8RVOL) : 0.40
+h8MFEDist = not na(adrBase) ? adrBase * h8MFEPct : h8IBRange * 2
+
+if h8Long
+    h8AmpelBarIdx := bar_index
+    h8AmpelIsLong := true
+    h8AmpelEntryPrice := close
+    h8TargetHigh := close + h8MFEDist
+    h8TargetLow := na
+
+if h8Short
+    h8AmpelBarIdx := bar_index
+    h8AmpelIsLong := false
+    h8AmpelEntryPrice := close
+    h8TargetLow := close - h8MFEDist
+    h8TargetHigh := na
+
+// === H8 PLOTTING =============================================================
+
+var box h8IBBox = na
+var box h8FormingIBBox = na
+var label h8FormingIBLbl = na
+var line h8ADRUpperLine = na
+var line h8ADRLowerLine = na
+var label h8ADRUpperLbl = na
+var label h8ADRLowerLbl = na
+var line h8ADRExtremeUpperLine = na
+var line h8ADRExtremeLowerLine = na
+var label h8ADRExtremeUpperLbl = na
+var label h8ADRExtremeLowerLbl = na
+
+if newDay1 and not na(h8IBBox)
+    box.delete(h8IBBox)
+    h8IBBox := na
+if newDay1
+    box.delete(h8FormingIBBox)
+    label.delete(h8FormingIBLbl)
+    line.delete(h8ADRUpperLine)
+    line.delete(h8ADRLowerLine)
+    label.delete(h8ADRUpperLbl)
+    label.delete(h8ADRLowerLbl)
+    line.delete(h8ADRExtremeUpperLine)
+    line.delete(h8ADRExtremeLowerLine)
+    label.delete(h8ADRExtremeUpperLbl)
+    label.delete(h8ADRExtremeLowerLbl)
+    h8FormingIBBox := na
+    h8FormingIBLbl := na
+    h8ADRUpperLine := na
+    h8ADRLowerLine := na
+    h8ADRUpperLbl := na
+    h8ADRLowerLbl := na
+    h8ADRExtremeUpperLine := na
+    h8ADRExtremeLowerLine := na
+    h8ADRExtremeUpperLbl := na
+    h8ADRExtremeLowerLbl := na
+
+ibForming = h8TfOK and h8Enable and not h8IBLocked and etMins >= ibStartMin and etMins < ibEndMin and not na(h8IBHigh) and not na(h8IBLow)
+if h8ShowFormingIBBox and ibForming
+    ibAdrPctNow = not na(adrBase) and adrBase > 0 ? (h8IBHigh - h8IBLow) / adrBase * 100 : na
+    if na(h8FormingIBBox)
+        h8FormingIBBox := box.new(nz(h8IBStartBarIdx, bar_index), h8IBHigh, bar_index, h8IBLow,
+             border_color=color.new(#9E9E9E, 45), bgcolor=h8FormingIBCol, border_width=1)
+    else
+        box.set_right(h8FormingIBBox, bar_index)
+        box.set_top(h8FormingIBBox, h8IBHigh)
+        box.set_bottom(h8FormingIBBox, h8IBLow)
+
+    formingTxt = "IB* $" + str.tostring(h8IBHigh - h8IBLow, "#.##") + (not na(ibAdrPctNow) ? " (" + str.tostring(ibAdrPctNow, "#.0") + "% ADR)" : "")
+    if na(h8FormingIBLbl)
+        h8FormingIBLbl := label.new(bar_index, h8IBHigh, formingTxt,
+             style=label.style_label_left, color=color.new(#9E9E9E, 75), textcolor=color.white, size=size.tiny)
+    else
+        label.set_x(h8FormingIBLbl, bar_index)
+        label.set_y(h8FormingIBLbl, h8IBHigh)
+        label.set_text(h8FormingIBLbl, formingTxt)
+
+if h8IBLocked and not na(h8FormingIBBox)
+    box.delete(h8FormingIBBox)
+    label.delete(h8FormingIBLbl)
+    h8FormingIBBox := na
+    h8FormingIBLbl := na
+
+adrRailsActive = h8TfOK and h8Enable and h8ShowADRRails and isRTH and etMins < ibEndMin and not na(adrRailUpper) and not na(adrRailLower)
+if adrRailsActive
+    railTxt = "+/-" + str.tostring(adrRailMultForDisplay, "#.##") + " ADR" + (h8UseDynamicADRRails and not na(pmRangeADR) ? " dyn" : "")
+    if na(h8ADRUpperLine)
+        h8ADRUpperLine := line.new(bar_index, adrRailUpper, bar_index, adrRailUpper, color=h8ADRCol, width=1, style=line.style_dashed)
+        h8ADRLowerLine := line.new(bar_index, adrRailLower, bar_index, adrRailLower, color=h8ADRCol, width=1, style=line.style_dashed)
+        h8ADRUpperLbl := label.new(bar_index, adrRailUpper, "O+" + railTxt, style=label.style_label_left, color=color.new(#9E9E9E, 85), textcolor=h8ADRCol, size=size.tiny)
+        h8ADRLowerLbl := label.new(bar_index, adrRailLower, "O-" + railTxt, style=label.style_label_left, color=color.new(#9E9E9E, 85), textcolor=h8ADRCol, size=size.tiny)
+    else
+        line.set_x2(h8ADRUpperLine, bar_index)
+        line.set_y1(h8ADRUpperLine, adrRailUpper)
+        line.set_y2(h8ADRUpperLine, adrRailUpper)
+        line.set_x2(h8ADRLowerLine, bar_index)
+        line.set_y1(h8ADRLowerLine, adrRailLower)
+        line.set_y2(h8ADRLowerLine, adrRailLower)
+        label.set_x(h8ADRUpperLbl, bar_index)
+        label.set_y(h8ADRUpperLbl, adrRailUpper)
+        label.set_text(h8ADRUpperLbl, "O+" + railTxt)
+        label.set_x(h8ADRLowerLbl, bar_index)
+        label.set_y(h8ADRLowerLbl, adrRailLower)
+        label.set_text(h8ADRLowerLbl, "O-" + railTxt)
+
+adrExtremeRailsActive = h8TfOK and h8Enable and h8ShowADRExtremeRails and isRTH and not na(adrExtremeUpper) and not na(adrExtremeLower)
+if adrExtremeRailsActive
+    if na(h8ADRExtremeUpperLine)
+        h8ADRExtremeUpperLine := line.new(bar_index, adrExtremeUpper, bar_index, adrExtremeUpper, color=h8ADRExtremeCol, width=1, style=line.style_dotted, extend=extend.right)
+        h8ADRExtremeLowerLine := line.new(bar_index, adrExtremeLower, bar_index, adrExtremeLower, color=h8ADRExtremeCol, width=1, style=line.style_dotted, extend=extend.right)
+        h8ADRExtremeUpperLbl := label.new(bar_index, adrExtremeUpper, "O+1 ADR", style=label.style_label_left, color=color.new(#F44336, 88), textcolor=h8ADRExtremeCol, size=size.tiny)
+        h8ADRExtremeLowerLbl := label.new(bar_index, adrExtremeLower, "O-1 ADR", style=label.style_label_left, color=color.new(#F44336, 88), textcolor=h8ADRExtremeCol, size=size.tiny)
+    else
+        line.set_x2(h8ADRExtremeUpperLine, bar_index)
+        line.set_y1(h8ADRExtremeUpperLine, adrExtremeUpper)
+        line.set_y2(h8ADRExtremeUpperLine, adrExtremeUpper)
+        line.set_x2(h8ADRExtremeLowerLine, bar_index)
+        line.set_y1(h8ADRExtremeLowerLine, adrExtremeLower)
+        line.set_y2(h8ADRExtremeLowerLine, adrExtremeLower)
+        label.set_x(h8ADRExtremeUpperLbl, bar_index)
+        label.set_y(h8ADRExtremeUpperLbl, adrExtremeUpper)
+        label.set_x(h8ADRExtremeLowerLbl, bar_index)
+        label.set_y(h8ADRExtremeLowerLbl, adrExtremeLower)
+
+if h8ShowIBBox and h8TfOK and h8IBLocked and not na(h8IBBarIdx)
+    if na(h8IBBox)
+        h8IBBox := box.new(h8IBBarIdx - h8IBMinutes, h8IBHigh, bar_index + 20, h8IBLow,
+             border_color=h8IBBorderCol, bgcolor=h8IBBoxCol, border_width=1,
+             extend=extend.right, border_style=line.style_solid)
+    else
+        box.set_right(h8IBBox, bar_index + 20)
+        box.set_top(h8IBBox, h8IBHigh)
+        box.set_bottom(h8IBBox, h8IBLow)
+
+h8VolTag = h8ShowVolBadge and h8IsHiVol ? " RVOL " + str.tostring(h8RVOL, "#.#") + "x" : ""
+
+if showLabels
+    if h8CleanLong
+        sd = h8StopDist(close)
+        qty = sharesForRisk(close, close - sd)
+        label.new(bar_index, close, "H8 Clean L" + h8VolTag + "\n" + fmtPrice(close) + "\nStp " + fmtPrice(close - sd) + "\nQty " + str.tostring(qty),
+             style=label.style_label_up, color=color.new(h8CleanCol, 70), textcolor=color.white, size=size.tiny)
+    if h8TrapLong
+        sd = h8StopDist(close)
+        qty = sharesForRisk(close, close - sd)
+        label.new(bar_index, close, "H8 Trap L" + h8VolTag + "\n" + fmtPrice(close) + "\nStp " + fmtPrice(close - sd) + "\nQty " + str.tostring(qty),
+             style=label.style_label_up, color=color.new(h8TrapCol, 70), textcolor=color.white, size=size.tiny)
+    if h8RetestLong
+        sd = h8StopDist(close)
+        qty = sharesForRisk(close, close - sd)
+        label.new(bar_index, close, "H8 Retest L" + h8VolTag + "\n" + fmtPrice(close) + "\nStp " + fmtPrice(close - sd) + "\nQty " + str.tostring(qty),
+             style=label.style_label_up, color=color.new(h8RetestCol, 70), textcolor=color.white, size=size.tiny)
+    if h8CleanShort
+        sd = h8StopDist(close)
+        qty = sharesForRisk(close, close + sd)
+        label.new(bar_index, close, "H8 Clean S" + h8VolTag + "\n" + fmtPrice(close) + "\nStp " + fmtPrice(close + sd) + "\nQty " + str.tostring(qty),
+             style=label.style_label_down, color=color.new(h8CleanCol, 70), textcolor=color.white, size=size.tiny)
+    if h8TrapShort
+        sd = h8StopDist(close)
+        qty = sharesForRisk(close, close + sd)
+        label.new(bar_index, close, "H8 Trap S" + h8VolTag + "\n" + fmtPrice(close) + "\nStp " + fmtPrice(close + sd) + "\nQty " + str.tostring(qty),
+             style=label.style_label_down, color=color.new(h8TrapCol, 70), textcolor=color.white, size=size.tiny)
+    if h8RetestShort
+        sd = h8StopDist(close)
+        qty = sharesForRisk(close, close + sd)
+        label.new(bar_index, close, "H8 Retest S" + h8VolTag + "\n" + fmtPrice(close) + "\nStp " + fmtPrice(close + sd) + "\nQty " + str.tostring(qty),
+             style=label.style_label_down, color=color.new(h8RetestCol, 70), textcolor=color.white, size=size.tiny)
+
+if h8ShowAmpel and h8AmpelReady and showLabels
+    ampelTxt = (h8AmpelGreen ? "GREEN" : h8AmpelRed ? "RED" : "YELLOW") + " " + (h8AmpelConfirms ? "OK" : "FAIL") + " W:" + str.tostring(h8AmpelAdvWick * 100, "#") + "%" + (h8AmpelIdealWick ? " *" : "")
+    ampelCol = h8AmpelGreen ? color.new(#4CAF50, 30) : h8AmpelRed ? color.new(#F44336, 30) : color.new(#FF9800, 30)
+    label.new(bar_index, h8AmpelIsLong ? low : high, ampelTxt,
+         style=h8AmpelIsLong ? label.style_label_up : label.style_label_down,
+         color=ampelCol, textcolor=color.white, size=size.tiny)
+
+plot(h8ShowTrail ? (h8HighInTrade ? h8HighStop : na) : na, "H8 Trail (Long)", color=color.new(#FFD600, 40), style=plot.style_stepline, linewidth=2)
+plot(h8ShowTrail ? (h8LowInTrade ? h8LowStop : na) : na, "H8 Trail (Short)", color=color.new(#FF6F00, 40), style=plot.style_stepline, linewidth=2)
+plot(h8ShowTarget and h8HighInTrade ? h8TargetHigh : na, "H8 Target (Long)", color=color.new(#00E676, 40), style=plot.style_stepline, linewidth=1)
+plot(h8ShowTarget and h8LowInTrade ? h8TargetLow : na, "H8 Target (Short)", color=color.new(#00E676, 40), style=plot.style_stepline, linewidth=1)
+plot(h8Enable and h8TfOK and h8IBLocked ? h8IBHigh : na, "IB High", color=color.new(#FFD600, 60), style=plot.style_stepline, linewidth=1)
+plot(h8Enable and h8TfOK and h8IBLocked ? h8IBLow : na, "IB Low", color=color.new(#FFD600, 60), style=plot.style_stepline, linewidth=1)
+
+// === SESSION CONTEXT ==========================================================
+
+h8IBRangeADR = (h8IBLocked and not na(adrBase) and adrBase > 0) ? h8IBRange / adrBase : na
+h8IBClass = h8IBLocked ? (na(h8IBRangeADR) ? "" : h8IBRangeADR < 0.30 ? "NARROW" : h8IBRangeADR > 0.60 ? "WIDE" : "NORMAL") : ""
+
+var float[] scCurPrices  = array.new_float(0)
+var float[] scCurVolumes = array.new_float(0)
+var float scVAH = na
+var float scVAL = na
+var float scPOC = na
+var float scPdHigh = na
+var float scPdLow  = na
+
+if newDay1
+    if array.size(scCurPrices) > 0 and not na(scPdHigh) and not na(scPdLow) and scPdHigh > scPdLow
+        float binSize = (scPdHigh - scPdLow) / scVABins
+        if binSize > 0
+            float[] volHist = array.new_float(scVABins, 0.0)
+            for i = 0 to array.size(scCurPrices) - 1
+                int bin = int(math.max(0, math.min(math.floor((array.get(scCurPrices, i) - scPdLow) / binSize), scVABins - 1)))
+                array.set(volHist, bin, array.get(volHist, bin) + array.get(scCurVolumes, i))
+
+            float maxVol = 0.0
+            int pocBin = 0
+            for b = 0 to scVABins - 1
+                if array.get(volHist, b) > maxVol
+                    maxVol := array.get(volHist, b)
+                    pocBin := b
+
+            scPOC := scPdLow + (pocBin + 0.5) * binSize
+            float totalVol = 0.0
+            for b = 0 to scVABins - 1
+                totalVol += array.get(volHist, b)
+
+            float targetVol = totalVol * (scVAPct / 100.0)
+            float capturedVol = maxVol
+            int vaLoBin = pocBin
+            int vaHiBin = pocBin
+            while capturedVol < targetVol and (vaLoBin > 0 or vaHiBin < scVABins - 1)
+                float addLo = vaLoBin > 0 ? array.get(volHist, vaLoBin - 1) : 0.0
+                float addHi = vaHiBin < scVABins - 1 ? array.get(volHist, vaHiBin + 1) : 0.0
+                if addHi >= addLo and vaHiBin < scVABins - 1
+                    vaHiBin += 1
+                    capturedVol += addHi
+                else if vaLoBin > 0
+                    vaLoBin -= 1
+                    capturedVol += addLo
+                else if vaHiBin < scVABins - 1
+                    vaHiBin += 1
+                    capturedVol += addHi
+                else
+                    break
+            scVAH := scPdLow + (vaHiBin + 1) * binSize
+            scVAL := scPdLow + vaLoBin * binSize
+
+    scPdHigh := na
+    scPdLow := na
+    array.clear(scCurPrices)
+    array.clear(scCurVolumes)
+
+if isRTH
+    scPdHigh := na(scPdHigh) ? high : math.max(scPdHigh, high)
+    scPdLow  := na(scPdLow)  ? low  : math.min(scPdLow, low)
+    array.push(scCurPrices, (high + low + close) / 3.0)
+    array.push(scCurVolumes, volume)
+
+var line scPOCLine = na
+var line scVAHLine = na
+var line scVALLine = na
+var label scPOCLbl = na
+var label scVAHLbl = na
+var label scVALLbl = na
+
+if newDay1 and scEnable and scShowVA and not na(scPOC)
+    line.delete(scPOCLine)
+    line.delete(scVAHLine)
+    line.delete(scVALLine)
+    label.delete(scPOCLbl)
+    label.delete(scVAHLbl)
+    label.delete(scVALLbl)
+    scPOCLine := line.new(bar_index, scPOC, bar_index + 1, scPOC, color=color.new(#FF9800, 20), width=2, style=line.style_dashed, extend=extend.right)
+    scVAHLine := line.new(bar_index, scVAH, bar_index + 1, scVAH, color=color.new(#4CAF50, 40), width=1, style=line.style_dashed, extend=extend.right)
+    scVALLine := line.new(bar_index, scVAL, bar_index + 1, scVAL, color=color.new(#F44336, 40), width=1, style=line.style_dashed, extend=extend.right)
+    scPOCLbl := label.new(bar_index + 5, scPOC, "POC", style=label.style_label_left, color=color.new(#FF9800, 80), textcolor=color.new(#FF9800, 20), size=size.tiny)
+    scVAHLbl := label.new(bar_index + 5, scVAH, "VAH", style=label.style_label_left, color=color.new(#4CAF50, 80), textcolor=color.new(#4CAF50, 40), size=size.tiny)
+    scVALLbl := label.new(bar_index + 5, scVAL, "VAL", style=label.style_label_left, color=color.new(#F44336, 80), textcolor=color.new(#F44336, 40), size=size.tiny)
+
+var float scRthOpen = na
+var float scDetectHigh = na
+var float scDetectLow  = na
+var bool  scDetectDone = false
+var string scOpenType = ""
+var string scOpenIcon = ""
+var string scOpenVsVA = ""
+
+if newDay1
+    scRthOpen := na
+    scDetectHigh := na
+    scDetectLow := na
+    scDetectDone := false
+    scOpenType := ""
+    scOpenIcon := ""
+    scOpenVsVA := ""
+
+if rthOpenBar
+    scRthOpen := open
+
+scIsDetectWindow = isRTH and etMins >= 570 and etMins < 600
+if scIsDetectWindow
+    scDetectHigh := na(scDetectHigh) ? high : math.max(scDetectHigh, high)
+    scDetectLow  := na(scDetectLow)  ? low  : math.min(scDetectLow, low)
+
+if etMins >= 600 and not scDetectDone and not na(scRthOpen) and not na(atrVal) and scEnable
+    scDetectDone := true
+    float moveUp = nz(scDetectHigh, high) - scRthOpen
+    float moveDown = scRthOpen - nz(scDetectLow, low)
+    float totalMove = math.max(moveUp, moveDown)
+
+    bool openAboveVA = not na(scVAH) and scRthOpen > scVAH
+    bool openBelowVA = not na(scVAL) and scRthOpen < scVAL
+    bool openInsideVA = not na(scVAH) and not na(scVAL) and scRthOpen >= scVAL and scRthOpen <= scVAH
+
+    scOpenVsVA := openAboveVA ? "Above VA" : openBelowVA ? "Below VA" : openInsideVA ? "In VA" : "N/A"
+
+    bool returnedToVA = false
+    if openAboveVA and nz(scDetectLow, low) <= scVAH
+        returnedToVA := true
+    if openBelowVA and nz(scDetectHigh, high) >= scVAL
+        returnedToVA := true
+
+    float retracePct = totalMove > 0 ? (moveUp > moveDown ? (nz(scDetectHigh, high) - close) / totalMove * 100 : (close - nz(scDetectLow, low)) / totalMove * 100) : 0
+
+    if totalMove >= atrVal * scDriveATR and retracePct <= scDriveRetrace
+        scOpenType := "DRIVE"
+        scOpenIcon := "D"
+    else if (openAboveVA or openBelowVA) and returnedToVA
+        scOpenType := "REJECT-REV"
+        scOpenIcon := "R"
+    else
+        scOpenType := "AUCTION"
+        scOpenIcon := "A"
+
+var label scOpenLbl = na
+if scDetectDone and scOpenType != "" and scShowOpenType and scEnable
+    label.delete(scOpenLbl)
+    color otCol = scOpenType == "DRIVE" ? #4CAF50 : scOpenType == "REJECT-REV" ? #FF9800 : #9E9E9E
+    string otNote = scOpenType == "DRIVE" ? "\n67% dir - DON'T FADE" : ""
+    scOpenLbl := label.new(bar_index, nz(scDetectHigh, high) + atrVal * 0.15,
+         scOpenIcon + " " + scOpenType + otNote,
+         style=label.style_label_down, color=color.new(otCol, 10), textcolor=otCol, size=size.normal)
+
+// === S8: EXTENSION SHORT ======================================================
+
+var int   s8ConsecBelow = 0
+var bool  s8Triggered = false
+var float s8EntryPrice = na
+var float s8StopPrice = na
+
+if newDay1
+    s8ConsecBelow := 0
+    s8Triggered := false
+    s8EntryPrice := na
+    s8StopPrice := na
+
+s8GapDownOK = gapForLogic <= -s8MinGap
+s8ValOK = not s8UseVAL or (not na(scVAL) and not na(scRthOpen) and scRthOpen < scVAL)
+s8BeforeCut = etMins < (s8Cutoff * 60)
+
+var bool s8Signal = false
+s8Signal := false
+
+if h8TfOK and s8Enable and isRTH and h8IBLocked and s8GapDownOK and s8ValOK and not s8Triggered and etMins >= 600 and s8BeforeCut
+    if close < h8IBLow
+        s8ConsecBelow += 1
+    else
+        s8ConsecBelow := 0
+
+    if s8ConsecBelow >= s8AcceptBars
+        s8Signal := true
+        s8Triggered := true
+        s8EntryPrice := close
+        s8StopPrice := h8IBLow + (s8StopPct / 100) * h8IBRange
+
+// === COMBINED ================================================================
+
+anyLong  = s5Long or s5mLong or s7Long or h8Long
+anyShort = s5Short or s5mShort or s7Short or h8Short or s8Signal
+
+// === S8 PLOTTING =============================================================
+
+s8Counting = h8TfOK and s8Enable and isRTH and h8IBLocked and s8GapDownOK and s8ValOK and not s8Triggered and s8ConsecBelow > 0 and etMins >= 600
+bgcolor(s8Counting ? color.new(s8Col, 90) : na)
+
+if showLabels and s8Signal
+    etDow = dayofweek(time, TZ)
+    isSweetDay = etDow == dayofweek.thursday or etDow == dayofweek.friday
+    qty = sharesForRisk(s8EntryPrice, s8StopPrice)
+    label.new(bar_index, high,
+         "S8 EXT SHORT" + (isSweetDay ? " *" : "") + "\n" +
+         fmtPrice(s8EntryPrice) + "\nStp " + fmtPrice(s8StopPrice) + "\nQty " + str.tostring(qty) + "\nGap " + str.tostring(gapForLogic, "#.#") + "%",
+         style=label.style_label_down, color=color.new(s8Col, 10),
+         textcolor=color.white, size=size.small)
+
+if showEntries and s8Signal and not na(s8StopPrice)
+    line.new(bar_index - 3, s8StopPrice, bar_index + 15, s8StopPrice,
+         color=color.new(s8Col, 30), width=2, style=line.style_dotted)
+
+// === S5/S5M/S7 PLOTTING ======================================================
+
+lineLen = 15
+
+if showEntries and (newE3Long or newE3Short)
+    pendingCol = newE3Long ? color.new(#4CAF50, 0) : color.new(#F44336, 0)
+    stopPx = newE3Long ? boxLow5 : boxHigh5
+    line.new(bar_index, midpoint5, bar_index + lineLen, midpoint5, color=pendingCol, style=line.style_dashed, width=2)
+    line.new(bar_index, stopPx, bar_index + lineLen, stopPx, color=color.new(stopCol, 50), style=line.style_dotted, width=1)
+
+if showBoxes and is5minNew
+    if newE3Long or newE3Short
+        setupIsS5 = s5LongSetup or s5ShortSetup
+        setupCol = setupIsS5 ? (newE3Long ? s5LongCol : s5ShortCol) : (newE3Long ? s5mLongCol : s5mShortCol)
+        box.new(bar_index - 5, boxHigh5, bar_index, boxLow5, border_color=color.new(setupCol, 60), bgcolor=color.new(setupCol, 93), border_width=1)
+    if s7Long or s7Short
+        box.new(bar_index - 5, boxHigh5, bar_index, boxLow5,
+             border_color=color.new(s7Long ? s7LongCol : s7ShortCol, 60),
+             bgcolor=color.new(#FF9800, 93), border_width=1, border_style=line.style_dashed)
+
+if showEntries and is5minNew
+    if s7Long
+        line.new(bar_index, boxLow5, bar_index + lineLen, boxLow5, color=color.new(stopCol, 50), style=line.style_dotted, width=1)
+    if s7Short
+        line.new(bar_index, boxHigh5, bar_index + lineLen, boxHigh5, color=color.new(stopCol, 50), style=line.style_dotted, width=1)
+
+if showLabels
+    if newE3Long or newE3Short
+        setupName = (s5LongSetup or s5ShortSetup) ? "S5" : "S5M"
+        label.new(bar_index, midpoint5,
+             setupName + " E3 PENDING " + (newE3Long ? "L" : "S") + "\nLmt " + fmtPrice(midpoint5) + "\nStp " + fmtPrice(newE3Long ? boxLow5 : boxHigh5),
+             style=label.style_label_right, color=color.new(newE3Long ? #4CAF50 : #F44336, 80),
+             textcolor=color.white, size=size.tiny)
+
+    if e3Cancelled
+        label.new(bar_index, close, "E3 CANCELED\nTimeout " + str.tostring(s5E3Timeout) + "x5m",
+             style=label.style_label_left, color=color.new(color.gray, 75), textcolor=color.white, size=size.tiny)
+
+    if s5Long or s5Short or s5mLong or s5mShort
+        filledLong = s5Long or s5mLong
+        fillName = (s5Long or s5Short) ? "S5" : "S5M"
+        qty = sharesForRisk(e3Entry, e3Stop)
+        label.new(bar_index, e3Entry,
+             fillName + " E3 FILL " + (filledLong ? "L" : "S") + "\n" + fmtPrice(e3Entry) + "\nStp " + fmtPrice(e3Stop) + "\nQty " + str.tostring(qty),
+             style=label.style_label_right, color=color.new(filledLong ? #4CAF50 : #F44336, 70),
+             textcolor=color.white, size=size.tiny)
+
+    if s7Long
+        qty = sharesForRisk(c5, boxLow5)
+        label.new(bar_index, c5, "S7 L\nStp " + fmtPrice(boxLow5) + "\nQty " + str.tostring(qty),
+             style=label.style_label_right, color=color.new(s7LongCol, 80), textcolor=color.white, size=size.tiny)
+    if s7Short
+        qty = sharesForRisk(c5, boxHigh5)
+        label.new(bar_index, c5, "S7 S\nStp " + fmtPrice(boxHigh5) + "\nQty " + str.tostring(qty),
+             style=label.style_label_right, color=color.new(s7ShortCol, 80), textcolor=color.white, size=size.tiny)
+
+// === GAP LABEL ================================================================
+
+var label gapLabel = na
+if showGap and s5mEnable and barstate.islast
+    label.delete(gapLabel)
+    gapDir  = gapForLogic > 0 ? "+ " : gapForLogic < 0 ? "- " : "0 "
+    gapLblCol = gapForLogic > 0 ? s5mLongCol : gapForLogic < 0 ? s5mShortCol : color.gray
+    gapLabel := label.new(bar_index + 3, close,
+         "GAP " + gapDir + str.tostring(math.abs(gapForLogic), "#.##") + "%",
+         style=label.style_label_left, color=color.new(gapLblCol, 85),
+         textcolor=gapLblCol, size=size.normal)
+
+// === INFO TABLE ===============================================================
+
+var table infoTbl = table.new(position.top_right, 2, 26,
+     bgcolor=color.new(color.black, 85), border_width=1, border_color=color.new(color.gray, 70))
+
+if showTable and barstate.islast
+    row = 0
+    table.cell(infoTbl, 0, row, "BREAKOUT v1.7", text_color=color.white, text_size=size.small)
+    table.cell(infoTbl, 1, row, h8TfOK ? "1m full" : isFiveMin ? "5m S5/S7 only" : "TF warn", text_color=h8TfOK ? color.green : color.yellow, text_size=size.tiny)
+    row += 1
+
+    if tfWarn
+        table.cell(infoTbl, 0, row, "TF", text_color=color.red, text_size=size.tiny)
+        table.cell(infoTbl, 1, row, "Use 1m or 5m", text_color=color.red, text_size=size.tiny)
+        row += 1
+    else if not h8TfOK
+        table.cell(infoTbl, 0, row, "H8/S8", text_color=color.yellow, text_size=size.tiny)
+        table.cell(infoTbl, 1, row, "1m only", text_color=color.yellow, text_size=size.tiny)
+        row += 1
+
+    table.cell(infoTbl, 0, row, "Box/ATR:", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTbl, 1, row, str.tostring(boxAtrRatio, "#.###"), text_color=isValidBox ? color.green : color.red, text_size=size.tiny)
+    row += 1
+
+    table.cell(infoTbl, 0, row, "Gap:", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTbl, 1, row, gapLocked ? str.tostring(gapForLogic, "#.##") + "%" : "wait RTH open",
+         text_color=gapForLogic > 0 ? color.green : gapForLogic < 0 ? color.red : color.gray, text_size=size.tiny)
+    row += 1
+
+    table.cell(infoTbl, 0, row, "5m Bars:", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTbl, 1, row, str.tostring(barCount5) + "/" + str.tostring(s5Warmup),
+         text_color=barCount5 >= s5Warmup ? color.green : color.yellow, text_size=size.tiny)
+    row += 1
+
+    table.cell(infoTbl, 0, row, "S5:", text_color=s5LongCol, text_size=size.tiny)
+    table.cell(infoTbl, 1, row, s5Enable ? (s5InWindow and barCount5 >= s5Warmup ? (e3Pending and e3System == 5 ? "E3 pending" : "ACTIVE") : "waiting") : "OFF",
+         text_color=s5Enable ? (s5InWindow and barCount5 >= s5Warmup ? color.green : color.yellow) : color.red, text_size=size.tiny)
+    row += 1
+
+    table.cell(infoTbl, 0, row, "S5M:", text_color=s5mLongCol, text_size=size.tiny)
+    table.cell(infoTbl, 1, row, s5mEnable ? (s5mInWindow ? (e3Pending and e3System == 55 ? "E3 pending" : "ACTIVE") : "waiting") : "OFF",
+         text_color=s5mEnable ? (s5mInWindow ? color.green : color.yellow) : color.red, text_size=size.tiny)
+    row += 1
+
+    table.cell(infoTbl, 0, row, "S7:", text_color=s7LongCol, text_size=size.tiny)
+    table.cell(infoTbl, 1, row, s7Enable ? "ACTIVE" : "OFF", text_color=s7Enable ? color.green : color.red, text_size=size.tiny)
+    row += 1
+
+    table.cell(infoTbl, 0, row, "H8:", text_color=h8CleanCol, text_size=size.tiny)
+    h8StatusStr = not h8Enable ? "OFF" : not h8TfOK ? "1m only" : not h8IBLocked ? "IB forming" : not h8GapOK ? "Gap<" + str.tostring(h8MinGap) + "%" : not h8RangeOK ? "IB<$" + str.tostring(h8MinIBRange) : not h8PriceOK ? "Price<$" + str.tostring(h8MinPrice) : "ACTIVE"
+    h8StatusCol = h8Active ? color.green : h8Enable and h8IBLocked ? color.yellow : color.red
+    table.cell(infoTbl, 1, row, h8StatusStr, text_color=h8StatusCol, text_size=size.tiny)
+    row += 1
+
+    if ibForming and h8Enable
+        ibAdrPctNowTbl = not na(adrBase) and adrBase > 0 ? (h8IBHigh - h8IBLow) / adrBase * 100 : na
+        table.cell(infoTbl, 0, row, "IB*:", text_color=color.gray, text_size=size.tiny)
+        table.cell(infoTbl, 1, row,
+             fmtPrice(h8IBHigh) + "-" + fmtPrice(h8IBLow) + " $" + str.tostring(h8IBHigh - h8IBLow, "#.##") + (not na(ibAdrPctNowTbl) ? " (" + str.tostring(ibAdrPctNowTbl, "#.0") + "% ADR)" : ""),
+             text_color=color.new(#BDBDBD, 0), text_size=size.tiny)
+        row += 1
+
+    if h8IBLocked and h8Enable
+        ibClassCol = h8IBClass == "NARROW" ? color.new(#FF9800, 0) : h8IBClass == "WIDE" ? color.new(#F44336, 0) : color.new(#4CAF50, 0)
+        ibClassStr = h8IBClass != "" ? " " + h8IBClass : ""
+        adrPctStr = not na(h8IBRangeADR) ? " (" + str.tostring(h8IBRangeADR * 100, "#.0") + "% ADR)" : ""
+        table.cell(infoTbl, 0, row, "IB:", text_color=color.gray, text_size=size.tiny)
+        table.cell(infoTbl, 1, row, fmtPrice(h8IBHigh) + "-" + fmtPrice(h8IBLow) + " $" + str.tostring(h8IBRange, "#.##") + ibClassStr + adrPctStr,
+             text_color=ibClassCol, text_size=size.tiny)
+        row += 1
+
+    if h8Enable and h8ShowADRRails and not na(adrRailUpper)
+        table.cell(infoTbl, 0, row, "ADR Rails:", text_color=color.gray, text_size=size.tiny)
+        table.cell(infoTbl, 1, row,
+             "+/-" + str.tostring(adrRailMultForDisplay, "#.##") + " ADR " + fmtPrice(adrRailUpper) + "/" + fmtPrice(adrRailLower),
+             text_color=color.new(#BDBDBD, 0), text_size=size.tiny)
+        row += 1
+
+    if h8Enable and h8ShowADRExtremeRails and not na(adrExtremeUpper)
+        table.cell(infoTbl, 0, row, "1 ADR:", text_color=color.gray, text_size=size.tiny)
+        table.cell(infoTbl, 1, row, fmtPrice(adrExtremeUpper) + "/" + fmtPrice(adrExtremeLower),
+             text_color=color.new(#F44336, 0), text_size=size.tiny)
+        row += 1
+
+    if h8Enable and h8RVOL > 0
+        rvCol = h8RVOL >= 3.0 ? color.new(#FF6F00, 0) : h8RVOL >= h8RVOLThreshold ? color.new(#FFD600, 0) : h8RVOL >= 1.0 ? color.new(#4CAF50, 0) : color.gray
+        table.cell(infoTbl, 0, row, "RVOL:", text_color=color.gray, text_size=size.tiny)
+        table.cell(infoTbl, 1, row, str.tostring(h8RVOL, "#.#") + "x", text_color=rvCol, text_size=size.tiny)
+        row += 1
+
+    table.cell(infoTbl, 0, row, "S8:", text_color=s8Col, text_size=size.tiny)
+    s8StatusStr = not s8Enable ? "OFF" : not h8TfOK ? "1m only" : not h8IBLocked ? "IB..." : not s8GapDownOK ? "No GapDn" : not s8ValOK ? "VAL fail" : s8Triggered ? "TRIGGERED" : s8ConsecBelow > 0 ? str.tostring(s8ConsecBelow) + "/" + str.tostring(s8AcceptBars) : "WATCHING"
+    s8StatusCol = not s8Enable ? color.red : s8Triggered ? s8Col : (not s8GapDownOK or not s8ValOK) ? color.gray : s8ConsecBelow > 0 ? color.new(#FF9800, 0) : color.green
+    table.cell(infoTbl, 1, row, s8StatusStr, text_color=s8StatusCol, text_size=size.tiny)
+    row += 1
+
+    if scEnable
+        if scDetectDone and scOpenType != ""
+            otTableCol = scOpenType == "DRIVE" ? color.new(#4CAF50, 0) : scOpenType == "REJECT-REV" ? color.new(#FF9800, 0) : color.gray
+            table.cell(infoTbl, 0, row, "Open:", text_color=color.gray, text_size=size.tiny)
+            table.cell(infoTbl, 1, row, scOpenIcon + " " + scOpenType, text_color=otTableCol, text_size=size.tiny)
+            row += 1
+
+        if scOpenVsVA != ""
+            ovcCol = scOpenVsVA == "Above VA" ? color.new(#4CAF50, 0) : scOpenVsVA == "Below VA" ? color.new(#F44336, 0) : color.new(#FF9800, 0)
+            table.cell(infoTbl, 0, row, "vs VA:", text_color=color.gray, text_size=size.tiny)
+            table.cell(infoTbl, 1, row, scOpenVsVA, text_color=ovcCol, text_size=size.tiny)
+            row += 1
+
+        if not na(scPOC)
+            table.cell(infoTbl, 0, row, "POC:", text_color=color.gray, text_size=size.tiny)
+            table.cell(infoTbl, 1, row, fmtPrice(scPOC), text_color=color.new(#FF9800, 0), text_size=size.tiny)
+            row += 1
+
+    table.cell(infoTbl, 0, row, "Risk:", text_color=color.gray, text_size=size.tiny)
+    table.cell(infoTbl, 1, row, "$" + str.tostring(riskUsd, "#"), text_color=color.white, text_size=size.tiny)
+
+// === ALERTS ==================================================================
+
+alertcondition(s5LongSetup, "S5 E3 Pending Long", "S5 E3 LONG pending limit at midpoint")
+alertcondition(s5ShortSetup, "S5 E3 Pending Short", "S5 E3 SHORT pending limit at midpoint")
+alertcondition(s5Long, "S5 E3 Filled Long", "S5 E3 LONG filled")
+alertcondition(s5Short, "S5 E3 Filled Short", "S5 E3 SHORT filled")
+alertcondition(s5mLongSetup, "S5M E3 Pending Long", "S5M E3 LONG pending limit")
+alertcondition(s5mShortSetup, "S5M E3 Pending Short", "S5M E3 SHORT pending limit")
+alertcondition(s5mLong, "S5M E3 Filled Long", "S5M E3 LONG filled")
+alertcondition(s5mShort, "S5M E3 Filled Short", "S5M E3 SHORT filled")
+alertcondition(e3Cancelled, "E3 Cancelled", "S5/S5M E3 order cancelled by timeout")
+alertcondition(s7Long, "S7 Long", "S7 LONG - Failed Breakout Reversal")
+alertcondition(s7Short, "S7 Short", "S7 SHORT - Failed Breakout Reversal")
+alertcondition(h8CleanLong, "H8 Clean Long", "H8 CLEAN LONG - IB Breakout")
+alertcondition(h8CleanShort, "H8 Clean Short", "H8 CLEAN SHORT - IB Breakout")
+alertcondition(h8TrapLong, "H8 Trap Long", "H8 TRAP LONG - Confirmed")
+alertcondition(h8TrapShort, "H8 Trap Short", "H8 TRAP SHORT - Confirmed")
+alertcondition(h8RetestLong, "H8 Retest Long", "H8 RETEST LONG - IB Edge")
+alertcondition(h8RetestShort, "H8 Retest Short", "H8 RETEST SHORT - IB Edge")
+alertcondition(h8Long, "H8 Any Long", "H8 LONG (Clean/Trap/Retest)")
+alertcondition(h8Short, "H8 Any Short", "H8 SHORT (Clean/Trap/Retest)")
+alertcondition(s8Signal, "S8 Extension Short", "S8 EXT SHORT - {{ticker}} @ {{close}}")
+alertcondition(anyLong, "Any Long", "LONG Signal (S5/S5M/S7/H8)")
+alertcondition(anyShort, "Any Short", "SHORT Signal (S5/S5M/S7/H8/S8)")

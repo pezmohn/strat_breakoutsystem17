@@ -1,0 +1,6 @@
+{
+  "risk_usd": 25,
+  "target_r": 2.0,
+  "min_trades": 20,
+  "notes": "Use with clean 1-minute intraday data. Keep premarket bars if you want accurate gap and volatility context."
+}

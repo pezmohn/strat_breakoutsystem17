@@ -1,0 +1,286 @@
+//@version=6
+indicator("Premarket Fibonacci Levels + 0.236 Position Sizer", overlay=true, max_lines_count=200, max_labels_count=200, max_boxes_count=30, max_bars_back=5000)
+max_bars_back(time, 5000)
+
+// Inputs
+showLabels = input.bool(true, "Show Price Labels", group="Visuals")
+showZones = input.bool(true, "Show Filled Zone", group="Visuals")
+lineWidth = input.int(2, "Line Width", minval=1, maxval=5, group="Visuals")
+
+// Sessions
+sessionTimezone = input.string("America/New_York", "Session Timezone", group="Sessions")
+premarketSession = input.session("0400-0930", "US Premarket Session", group="Sessions")
+previewSession = input.session("0929-0930", "Extension Preview Window", group="Sessions")
+
+// Fibonacci levels
+show236 = input.bool(true, "Show 23.6% Level", group="Fibonacci Levels")
+show50 = input.bool(true, "Show 50% Level", group="Fibonacci Levels")
+show786 = input.bool(true, "Show 78.6% Level", group="Fibonacci Levels")
+
+// Extensions
+showPreviewExtensions = input.bool(true, "Show Extensions 1 Min Before Open", group="Extensions")
+previewTransparency = input.int(45, "Preview Extension Transparency", minval=0, maxval=100, group="Extensions")
+ext1272 = input.bool(true, "Show 127.2% Extension", group="Extensions")
+ext1618 = input.bool(true, "Show 161.8% Extension", group="Extensions")
+ext2272 = input.bool(true, "Show 227.2% Extension", group="Extensions")
+
+// Position sizing
+showSizerTable = input.bool(true, "Show Position Sizer Table", group="Position Sizer")
+showTradeLines = input.bool(true, "Show Entry / SL / TP Lines", group="Position Sizer")
+baseRiskUsd = input.float(25.0, "Base Risk USD", minval=0.01, step=1.0, group="Position Sizer")
+riskMultiple = input.float(1.0, "Risk Multiple", minval=0.01, step=0.25, group="Position Sizer")
+usePointValue = input.bool(false, "Use Symbol Point Value", group="Position Sizer")
+roundQty = input.bool(true, "Round Qty Down", group="Position Sizer")
+tradeDirection = input.string("Both", "Trade Direction", options=["Both", "Long", "Short"], group="Position Sizer")
+entryExtension = input.string("127.2%", "Entry Extension", options=["127.2%", "161.8%", "227.2%"], group="Position Sizer")
+tablePosInput = input.string("Top Right", "Table Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group="Position Sizer")
+
+// Colors
+highColor = input.color(color.rgb(33, 150, 243), "High/100% Level Color", group="Colors")
+lowColor = input.color(color.rgb(76, 175, 80), "Low/0% Level Color", group="Colors")
+midColor = input.color(color.gray, "50% Level Color", group="Colors")
+fibColor = input.color(color.yellow, "23.6% & 78.6% Level Color", group="Colors")
+extUpColor = input.color(color.rgb(155, 39, 176), "Upside Extension Color", group="Colors")
+extDownColor = input.color(color.rgb(244, 67, 54), "Downside Extension Color", group="Colors")
+entryColor = input.color(color.white, "Entry Line Color", group="Colors")
+slColor = input.color(color.red, "SL Line Color", group="Colors")
+tpColor = input.color(color.lime, "TP Line Color", group="Colors")
+
+inPremarket() =>
+    not na(time(timeframe.period, premarketSession, sessionTimezone))
+
+inPreviewWindow() =>
+    showPreviewExtensions and not na(time(timeframe.period, previewSession, sessionTimezone))
+
+tablePosition = switch tablePosInput
+    "Top Right" => position.top_right
+    "Top Left" => position.top_left
+    "Bottom Right" => position.bottom_right
+    => position.bottom_left
+
+// Premarket range
+var float premarketHigh = na
+var float premarketLow = na
+var int premarketStartBar = na
+
+// Objects
+var line line0 = na
+var line line1 = na
+var line line236 = na
+var line line50 = na
+var line line786 = na
+var box zoneMain = na
+
+var line lineExt1272Up = na
+var line lineExt1618Up = na
+var line lineExt2272Up = na
+var line lineExt1272Down = na
+var line lineExt1618Down = na
+var line lineExt2272Down = na
+
+var line longEntryLine = na
+var line longSlLine = na
+var line longTpLine = na
+var line shortEntryLine = na
+var line shortSlLine = na
+var line shortTpLine = na
+
+var label label0 = na
+var label label1 = na
+var label label236 = na
+var label label50 = na
+var label label786 = na
+var label labelExt1272Up = na
+var label labelExt1618Up = na
+var label labelExt2272Up = na
+var label labelExt1272Down = na
+var label labelExt1618Down = na
+var label labelExt2272Down = na
+
+deleteAllObjects() =>
+    line.delete(line0)
+    line.delete(line1)
+    line.delete(line236)
+    line.delete(line50)
+    line.delete(line786)
+    box.delete(zoneMain)
+
+    line.delete(lineExt1272Up)
+    line.delete(lineExt1618Up)
+    line.delete(lineExt2272Up)
+    line.delete(lineExt1272Down)
+    line.delete(lineExt1618Down)
+    line.delete(lineExt2272Down)
+
+    line.delete(longEntryLine)
+    line.delete(longSlLine)
+    line.delete(longTpLine)
+    line.delete(shortEntryLine)
+    line.delete(shortSlLine)
+    line.delete(shortTpLine)
+
+    label.delete(label0)
+    label.delete(label1)
+    label.delete(label236)
+    label.delete(label50)
+    label.delete(label786)
+    label.delete(labelExt1272Up)
+    label.delete(labelExt1618Up)
+    label.delete(labelExt2272Up)
+    label.delete(labelExt1272Down)
+    label.delete(labelExt1618Down)
+    label.delete(labelExt2272Down)
+
+isNewPremarket = inPremarket() and not inPremarket()[1]
+
+if isNewPremarket
+    deleteAllObjects()
+    premarketHigh := na
+    premarketLow := na
+    premarketStartBar := bar_index
+
+if inPremarket()
+    premarketHigh := na(premarketHigh) ? high : math.max(premarketHigh, high)
+    premarketLow := na(premarketLow) ? low : math.min(premarketLow, low)
+
+// Levels
+fibRange = premarketHigh - premarketLow
+validRange = not na(premarketHigh) and not na(premarketLow) and fibRange > 0
+
+level0 = premarketLow
+level1 = premarketHigh
+level236 = premarketLow + fibRange * 0.236
+level50 = premarketLow + fibRange * 0.5
+level786 = premarketLow + fibRange * 0.786
+
+levelExt1272Up = premarketHigh + fibRange * 0.272
+levelExt1618Up = premarketHigh + fibRange * 0.618
+levelExt2272Up = premarketHigh + fibRange * 1.272
+
+levelExt1272Down = premarketLow - fibRange * 0.272
+levelExt1618Down = premarketLow - fibRange * 0.618
+levelExt2272Down = premarketLow - fibRange * 1.272
+
+riskDistance = validRange ? fibRange * 0.236 : na
+riskCash = baseRiskUsd * riskMultiple
+pointValue = usePointValue and syminfo.pointvalue > 0 ? syminfo.pointvalue : 1.0
+qtyRaw = validRange and riskDistance > 0 ? riskCash / (riskDistance * pointValue) : na
+qty = roundQty and not na(qtyRaw) ? math.floor(qtyRaw) : qtyRaw
+
+longEntry = entryExtension == "127.2%" ? levelExt1272Down : entryExtension == "161.8%" ? levelExt1618Down : levelExt2272Down
+longSl = longEntry - riskDistance
+longTp = longEntry + riskDistance
+
+shortEntry = entryExtension == "127.2%" ? levelExt1272Up : entryExtension == "161.8%" ? levelExt1618Up : levelExt2272Up
+shortSl = shortEntry + riskDistance
+shortTp = shortEntry - riskDistance
+
+drawPremarketLevels = validRange and inPremarket()
+extensionsVisible = validRange and inPreviewWindow()
+
+if drawPremarketLevels
+    startX = premarketStartBar
+    endX = bar_index
+
+    deleteAllObjects()
+
+    line0 := line.new(startX, level0, endX, level0, xloc=xloc.bar_index, extend=extend.none, color=lowColor, width=lineWidth)
+    line1 := line.new(startX, level1, endX, level1, xloc=xloc.bar_index, extend=extend.none, color=highColor, width=lineWidth)
+
+    if show236
+        line236 := line.new(startX, level236, endX, level236, xloc=xloc.bar_index, extend=extend.none, color=fibColor, style=line.style_dotted, width=lineWidth)
+
+    if show50
+        line50 := line.new(startX, level50, endX, level50, xloc=xloc.bar_index, extend=extend.none, color=midColor, style=line.style_dotted, width=lineWidth)
+
+    if show786
+        line786 := line.new(startX, level786, endX, level786, xloc=xloc.bar_index, extend=extend.none, color=fibColor, style=line.style_dotted, width=lineWidth)
+
+    if showZones
+        zoneMain := box.new(startX, level1, endX, level0, xloc=xloc.bar_index, bgcolor=color.new(color.blue, 95), border_color=na)
+
+    if extensionsVisible
+        currentExtUpColor = color.new(extUpColor, previewTransparency)
+        currentExtDownColor = color.new(extDownColor, previewTransparency)
+
+        if ext1272
+            lineExt1272Up := line.new(startX, levelExt1272Up, endX, levelExt1272Up, xloc=xloc.bar_index, extend=extend.none, color=currentExtUpColor, style=line.style_dashed, width=lineWidth)
+            lineExt1272Down := line.new(startX, levelExt1272Down, endX, levelExt1272Down, xloc=xloc.bar_index, extend=extend.none, color=currentExtDownColor, style=line.style_dashed, width=lineWidth)
+
+        if ext1618
+            lineExt1618Up := line.new(startX, levelExt1618Up, endX, levelExt1618Up, xloc=xloc.bar_index, extend=extend.none, color=currentExtUpColor, style=line.style_dashed, width=lineWidth)
+            lineExt1618Down := line.new(startX, levelExt1618Down, endX, levelExt1618Down, xloc=xloc.bar_index, extend=extend.none, color=currentExtDownColor, style=line.style_dashed, width=lineWidth)
+
+        if ext2272
+            lineExt2272Up := line.new(startX, levelExt2272Up, endX, levelExt2272Up, xloc=xloc.bar_index, extend=extend.none, color=currentExtUpColor, style=line.style_dashed, width=lineWidth)
+            lineExt2272Down := line.new(startX, levelExt2272Down, endX, levelExt2272Down, xloc=xloc.bar_index, extend=extend.none, color=currentExtDownColor, style=line.style_dashed, width=lineWidth)
+
+        if showTradeLines
+            if tradeDirection == "Both" or tradeDirection == "Long"
+                longEntryLine := line.new(startX, longEntry, endX, longEntry, xloc=xloc.bar_index, extend=extend.none, color=entryColor, style=line.style_solid, width=1)
+                longSlLine := line.new(startX, longSl, endX, longSl, xloc=xloc.bar_index, extend=extend.none, color=slColor, style=line.style_dotted, width=1)
+                longTpLine := line.new(startX, longTp, endX, longTp, xloc=xloc.bar_index, extend=extend.none, color=tpColor, style=line.style_dotted, width=1)
+
+            if tradeDirection == "Both" or tradeDirection == "Short"
+                shortEntryLine := line.new(startX, shortEntry, endX, shortEntry, xloc=xloc.bar_index, extend=extend.none, color=entryColor, style=line.style_solid, width=1)
+                shortSlLine := line.new(startX, shortSl, endX, shortSl, xloc=xloc.bar_index, extend=extend.none, color=slColor, style=line.style_dotted, width=1)
+                shortTpLine := line.new(startX, shortTp, endX, shortTp, xloc=xloc.bar_index, extend=extend.none, color=tpColor, style=line.style_dotted, width=1)
+
+    if showLabels
+        labelX = bar_index
+        labelBg = color.new(color.white, 100)
+
+        label0 := label.new(labelX, level0, "PM Low (" + str.tostring(level0, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=lowColor)
+        label1 := label.new(labelX, level1, "PM High (" + str.tostring(level1, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=highColor)
+
+        if show236
+            label236 := label.new(labelX, level236, "23.6% (" + str.tostring(level236, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=fibColor)
+
+        if show50
+            label50 := label.new(labelX, level50, "50% (" + str.tostring(level50, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=midColor)
+
+        if show786
+            label786 := label.new(labelX, level786, "78.6% (" + str.tostring(level786, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=fibColor)
+
+        if extensionsVisible
+            if ext1272
+                labelExt1272Up := label.new(labelX, levelExt1272Up, "Preview 127.2% (" + str.tostring(levelExt1272Up, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=extUpColor)
+                labelExt1272Down := label.new(labelX, levelExt1272Down, "Preview -27.2% (" + str.tostring(levelExt1272Down, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=extDownColor)
+
+            if ext1618
+                labelExt1618Up := label.new(labelX, levelExt1618Up, "Preview 161.8% (" + str.tostring(levelExt1618Up, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=extUpColor)
+                labelExt1618Down := label.new(labelX, levelExt1618Down, "Preview -61.8% (" + str.tostring(levelExt1618Down, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=extDownColor)
+
+            if ext2272
+                labelExt2272Up := label.new(labelX, levelExt2272Up, "Preview 227.2% (" + str.tostring(levelExt2272Up, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=extUpColor)
+                labelExt2272Down := label.new(labelX, levelExt2272Down, "Preview -127.2% (" + str.tostring(levelExt2272Down, format.mintick) + ")", xloc=xloc.bar_index, style=label.style_label_left, color=labelBg, textcolor=extDownColor)
+
+// Table
+var table sizerTable = table.new(tablePosition, 2, 8, bgcolor=color.new(color.black, 75), frame_color=color.new(color.gray, 40), frame_width=1, border_color=color.new(color.gray, 70), border_width=1)
+
+if barstate.islast and showSizerTable
+    table.cell(sizerTable, 0, 0, "PM Sizer", text_color=color.yellow, bgcolor=color.new(color.blue, 25), text_size=size.tiny)
+    table.cell(sizerTable, 1, 0, entryExtension, text_color=color.yellow, bgcolor=color.new(color.blue, 25), text_size=size.tiny)
+
+    table.cell(sizerTable, 0, 1, "Range", text_color=color.white, text_size=size.tiny)
+    table.cell(sizerTable, 1, 1, validRange ? str.tostring(fibRange, format.mintick) : "n/a", text_color=color.white, text_size=size.tiny)
+
+    table.cell(sizerTable, 0, 2, ".236", text_color=color.white, text_size=size.tiny)
+    table.cell(sizerTable, 1, 2, validRange ? str.tostring(riskDistance, format.mintick) : "n/a", text_color=color.white, text_size=size.tiny)
+
+    table.cell(sizerTable, 0, 3, "Risk", text_color=color.white, text_size=size.tiny)
+    table.cell(sizerTable, 1, 3, "$" + str.tostring(riskCash, "#.##"), text_color=color.white, text_size=size.tiny)
+
+    table.cell(sizerTable, 0, 4, "Qty", text_color=color.white, text_size=size.tiny)
+    table.cell(sizerTable, 1, 4, validRange ? str.tostring(qty, "#.####") : "n/a", text_color=color.lime, text_size=size.tiny)
+
+    table.cell(sizerTable, 0, 5, "L", text_color=color.white, text_size=size.tiny)
+    table.cell(sizerTable, 1, 5, validRange ? str.tostring(longEntry, format.mintick) + "|" + str.tostring(longSl, format.mintick) + "|" + str.tostring(longTp, format.mintick) : "n/a", text_color=color.lime, text_size=size.tiny)
+
+    table.cell(sizerTable, 0, 6, "S", text_color=color.white, text_size=size.tiny)
+    table.cell(sizerTable, 1, 6, validRange ? str.tostring(shortEntry, format.mintick) + "|" + str.tostring(shortSl, format.mintick) + "|" + str.tostring(shortTp, format.mintick) : "n/a", text_color=color.red, text_size=size.tiny)
+
+    table.cell(sizerTable, 0, 7, "RR", text_color=color.white, text_size=size.tiny)
+    table.cell(sizerTable, 1, 7, "1:1", text_color=color.white, text_size=size.tiny)
+
+bgcolor(inPremarket() ? color.new(color.purple, 95) : na, title="US Premarket Session")
